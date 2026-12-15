@@ -27,36 +27,52 @@ for _m in range(512):
 COMBOS = [tuple(c) for c in COMBOS]
 FULL = 0x3FE
 POP = [i.bit_count() for i in range(1024)]
+# Clue token -> (down sum, across sum), 0 when absent.  Tokens repeat
+# heavily across a batch, so caching skips partition + int parsing.
+CLUES = {}
 
 
-def solve_puzzle(lines):
-    rows = [line.split(b" ") for line in lines]
-    nrows = len(rows)
-    ncols = len(rows[0])
-    grid = []
+def solve_puzzle(block):
+    # One C-level split for the whole block.  Tokens are separated by
+    # exactly one space or newline, so a running offset of len+1 per
+    # token tracks each dot's absolute position for output patching.
+    toks = block.split()
+    first_nl = block.find(b"\n")
+    ncols = block.count(b" ", 0, first_nl) + 1 if first_nl >= 0 else len(toks)
+    grid = []  # flat, row-major; cell id or -1
+    gappend = grid.append
     across_clues = []
     down_clues = []
-    dot_pos = []  # per line: list of (char position, cell id)
+    dot_pos = []  # (absolute char position in block, cell id)
+    dappend = dot_pos.append
     n = 0
-    for r in range(nrows):
-        grow = []
-        dots = []
-        pos = 0
-        for c, tok in enumerate(rows[r]):
-            if tok == b".":
-                grow.append(n)
-                dots.append((pos, n))
-                n += 1
-            else:
-                grow.append(-1)
+    pos = 0
+    r = 0
+    c = 0
+    clues_get = CLUES.get
+    for tok in toks:
+        if tok == b".":
+            gappend(n)
+            dappend((pos, n))
+            n += 1
+        else:
+            gappend(-1)
+            pair = clues_get(tok)
+            if pair is None:
                 down_s, _, across_s = tok.partition(b"\\")
-                if down_s:
-                    down_clues.append((r, c, int(down_s)))
-                if across_s:
-                    across_clues.append((r, c, int(across_s)))
-            pos += len(tok) + 1
-        grid.append(grow)
-        dot_pos.append(dots)
+                pair = (int(down_s) if down_s else 0,
+                        int(across_s) if across_s else 0)
+                CLUES[tok] = pair
+            if pair[0]:
+                down_clues.append((r, c, pair[0]))
+            if pair[1]:
+                across_clues.append((r, c, pair[1]))
+        pos += len(tok) + 1
+        c += 1
+        if c == ncols:
+            c = 0
+            r += 1
+    nrows = r
 
     run_cells = []
     run_combos = []
@@ -66,11 +82,11 @@ def solve_puzzle(lines):
 
     for r, c, s in across_clues:
         cells = []
-        cc = c + 1
-        grow = grid[r]
-        while cc < ncols and grow[cc] >= 0:
-            cells.append(grow[cc])
-            cc += 1
+        i = r * ncols + c + 1
+        end = (r + 1) * ncols
+        while i < end and grid[i] >= 0:
+            cells.append(grid[i])
+            i += 1
         idx = len(run_cells)
         key = len(cells) * 46 + s
         run_cells.append(tuple(cells))
@@ -79,12 +95,13 @@ def solve_puzzle(lines):
         for cell in cells:
             cell_across[cell] = idx
             dom0[cell] &= union
+    total = nrows * ncols
     for r, c, s in down_clues:
         cells = []
-        rr = r + 1
-        while rr < nrows and grid[rr][c] >= 0:
-            cells.append(grid[rr][c])
-            rr += 1
+        i = (r + 1) * ncols + c
+        while i < total and grid[i] >= 0:
+            cells.append(grid[i])
+            i += ncols
         idx = len(run_cells)
         key = len(cells) * 46 + s
         run_cells.append(tuple(cells))
@@ -95,43 +112,94 @@ def solve_puzzle(lines):
             dom0[cell] &= union
 
     nruns = len(run_cells)
+    n_across = len(across_clues)
+    # Flatten each run into one tuple unpacked once per visit.  A run
+    # with a single combination stores the mask itself instead of a
+    # 1-tuple: every domain is already a subset of that mask, so the
+    # combination is always feasible and allowed == inter == mask.
+    run_data = [
+        (cells, combos[0] if len(combos) == 1 else combos)
+        for cells, combos in zip(run_cells, run_combos)
+    ]
 
-    def propagate(dom, stack):
+    def propagate(dom, stack, strong):
+        # Weak mode (first attempt) skips two costly refinements: the
+        # per-cell hit test on combinations and requeueing a run for
+        # its own narrowing.  Both only weaken pruning, never soundness
+        # (allowed stays a superset, forced digits stay forced), and
+        # search validates a fully assigned grid run by run.  If the
+        # weak attempt exhausts its node budget, restarts run strong,
+        # restoring the full fixpoint for pathological puzzles.
         inq = bytearray(nruns)
         for r in stack:
             inq[r] = 1
+        push = stack.append
+        pop_stack = stack.pop
+        runs = run_data
         while stack:
-            r = stack.pop()
+            r = pop_stack()
             inq[r] = 0
-            cells = run_cells[r]
+            cells, combos = runs[r]
             assigned = 0
             union_all = 0
+            multi = False
             for cell in cells:
                 d = dom[cell]
                 if not d:
                     return False
                 union_all |= d
-                if not d & (d - 1):
-                    if assigned & d:
-                        return False
-                    assigned |= d
-            allowed = 0
-            inter = FULL
-            feasible = False
-            for m in run_combos[r]:
-                if m & assigned != assigned or m & ~union_all:
-                    continue
-                for cell in cells:
-                    if not dom[cell] & m:
-                        break
+                if d & (d - 1):
+                    multi = True
+                elif assigned & d:
+                    return False
                 else:
+                    assigned |= d
+            if not multi:
+                # Fully assigned: valid only if the digits form one of
+                # the run's combinations; nothing left to narrow.
+                if type(combos) is int:
+                    if assigned != combos:
+                        return False
+                elif assigned not in combos:
+                    return False
+                continue
+            if type(combos) is int:
+                allowed = combos
+                inter = combos
+            elif strong:
+                allowed = 0
+                inter = FULL
+                feasible = False
+                not_union = ~union_all
+                for m in combos:
+                    if m & not_union or assigned & ~m:
+                        continue
+                    for cell in cells:
+                        if not dom[cell] & m:
+                            break
+                    else:
+                        allowed |= m
+                        inter &= m
+                        feasible = True
+                        if allowed == union_all and inter == assigned:
+                            break
+                if not feasible:
+                    return False
+            else:
+                allowed = 0
+                inter = FULL
+                feasible = False
+                not_union = ~union_all
+                for m in combos:
+                    if m & not_union or assigned & ~m:
+                        continue
                     allowed |= m
                     inter &= m
                     feasible = True
                     if allowed == union_all and inter == assigned:
                         break
-            if not feasible:
-                return False
+                if not feasible:
+                    return False
             # Digits every feasible combination needs, when only one cell
             # of the run can still take them, are forced into that cell.
             forced = None
@@ -154,43 +222,72 @@ def solve_puzzle(lines):
                     if only in forced:
                         return False
                     forced[only] = bit
-            push = stack.append
+            # A changed cell requeues its crossing run.  In strong mode
+            # the first change also requeues this run once, since
+            # narrowing (especially a forced digit) can rule out
+            # further combinations of it; weak mode skips that revisit,
+            # which measurements showed is usually wasted work.
+            # Across runs were built first, so orientation picks the map.
+            others = cell_down if r < n_across else cell_across
+            not_assigned = ~assigned
+            changed = False
             for cell in cells:
                 d = dom[cell]
                 nd = d & allowed
                 if d & (d - 1):
-                    nd &= ~assigned
-                if forced is not None:
-                    bit = forced.get(cell)
-                    if bit is not None:
-                        nd &= bit
+                    nd &= not_assigned
                 if not nd:
                     return False
                 if nd != d:
                     dom[cell] = nd
-                    other = cell_across[cell]
+                    if strong and not changed:
+                        changed = True
+                        if not inq[r]:
+                            inq[r] = 1
+                            push(r)
+                    other = others[cell]
                     if other >= 0 and not inq[other]:
                         inq[other] = 1
                         push(other)
-                    other = cell_down[cell]
-                    if other >= 0 and not inq[other]:
-                        inq[other] = 1
-                        push(other)
+            if forced is not None:
+                for cell, bit in forced.items():
+                    d = dom[cell]
+                    nd = d & bit
+                    if not nd:
+                        return False
+                    if nd != d:
+                        dom[cell] = nd
+                        if strong and not changed:
+                            changed = True
+                            if not inq[r]:
+                                inq[r] = 1
+                                push(r)
+                        other = others[cell]
+                        if other >= 0 and not inq[other]:
+                            inq[other] = 1
+                            push(other)
         return True
 
-    state = {"nodes": 0, "limit": 400, "attempt": 0}
+    # nodes, node limit, restart attempt.  Attempt 0 is the weak,
+    # cheap propagation with a small budget; attempt 1 repeats with
+    # strong propagation in the original digit order; later attempts
+    # reshuffle the digit order with a doubling budget.  Large puzzles
+    # skip the weak attempt: there its extra search nodes cost more
+    # than the cheaper propagation saves.
+    state = [0, 120, 0] if n <= 200 else [0, 400, 1]
 
     def search(dom, stack):
-        state["nodes"] += 1
-        if state["nodes"] > state["limit"]:
+        state[0] += 1
+        if state[0] > state[1]:
             raise TimeoutError
-        if not propagate(dom, stack):
+        if not propagate(dom, stack, state[2] > 0):
             return None
         best = -1
         best_n = 10
         best_d = 0
+        pop = POP
         for i, d in enumerate(dom):
-            cnt = POP[d]
+            cnt = pop[d]
             if 1 < cnt < best_n:
                 best = i
                 best_n = cnt
@@ -198,22 +295,46 @@ def solve_puzzle(lines):
                 if cnt == 2:
                     break
         if best < 0:
+            # Weak propagation is deliberately not run to a full
+            # fixpoint, so a fully assigned grid is validated run by
+            # run before acceptance; this keeps weak mode sound even
+            # where its pruning missed a contradiction.
+            for cells, combos in run_data:
+                mask = 0
+                for cell in cells:
+                    mask |= dom[cell]
+                if type(combos) is int:
+                    if mask != combos:
+                        return None
+                elif mask not in combos:
+                    return None
             return dom
-        seed = [cell_across[best], cell_down[best]]
+        seed = (cell_across[best], cell_down[best])
+        attempt = state[2]
+        if attempt < 2:
+            m = best_d
+            while m:
+                bit = m & -m
+                m ^= bit
+                nd = dom.copy()
+                nd[best] = bit
+                got = search(nd, list(seed))
+                if got is not None:
+                    return got
+            return None
         bits = []
         m = best_d
         while m:
             bit = m & -m
             m ^= bit
             bits.append(bit)
-        attempt = state["attempt"]
-        if attempt:
-            # Deterministic reshuffle on restart, to escape a bad
-            # digit ordering without giving up reproducibility.
-            shift = (attempt + best) % len(bits)
-            bits = bits[shift:] + bits[:shift]
-            if attempt & 1:
-                bits.reverse()
+        # Deterministic reshuffle on later restarts, to escape a bad
+        # digit ordering without giving up reproducibility.
+        attempt -= 1
+        shift = (attempt + best) % len(bits)
+        bits = bits[shift:] + bits[:shift]
+        if attempt & 1:
+            bits.reverse()
         for bit in bits:
             nd = dom.copy()
             nd[best] = bit
@@ -224,28 +345,25 @@ def solve_puzzle(lines):
 
     dom = None
     while dom is None:
-        state["nodes"] = 0
+        state[0] = 0
         try:
             dom = search(dom0.copy(), list(range(nruns)))
         except TimeoutError:
-            state["attempt"] += 1
-            if state["attempt"] > 24:
+            state[2] += 1
+            if state[2] > 25:
                 raise
-            state["limit"] *= 2
-    out_lines = []
-    for r in range(nrows):
-        ba = bytearray(lines[r])
-        for pos, cell in dot_pos[r]:
-            ba[pos] = 48 + (dom[cell].bit_length() - 1)
-        out_lines.append(bytes(ba))
-    return b"\n".join(out_lines)
+            state[1] = 400 if state[2] == 1 else state[1] * 2
+    ba = bytearray(block)
+    for pos, cell in dot_pos:
+        ba[pos] = 48 + (dom[cell].bit_length() - 1)
+    return bytes(ba)
 
 
 def solve_batch(data):
     text = data.strip(b"\n")
     if not text:
         return b""
-    parts = [solve_puzzle(block.split(b"\n")) for block in text.split(b"\n\n")]
+    parts = [solve_puzzle(block) for block in text.split(b"\n\n")]
     return b"\n\n".join(parts) + b"\n"
 
 
