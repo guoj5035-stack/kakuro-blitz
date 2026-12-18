@@ -38,7 +38,15 @@ def solve_puzzle(block):
     # token tracks each dot's absolute position for output patching.
     toks = block.split()
     first_nl = block.find(b"\n")
-    ncols = block.count(b" ", 0, first_nl) + 1 if first_nl >= 0 else len(toks)
+    if b"  " in block or b"\t" in block or b"\r" in block:
+        # Irregular spacing breaks the len+1 offset tracking; recover
+        # exact token positions and the first row's token count.
+        import re
+        positions = [m.start() for m in re.finditer(rb"\S+", block)]
+        ncols = len(block[:first_nl].split()) if first_nl >= 0 else len(toks)
+    else:
+        positions = None
+        ncols = block.count(b" ", 0, first_nl) + 1 if first_nl >= 0 else len(toks)
     grid = []  # flat, row-major; cell id or -1
     gappend = grid.append
     across_clues = []
@@ -50,7 +58,9 @@ def solve_puzzle(block):
     r = 0
     c = 0
     clues_get = CLUES.get
-    for tok in toks:
+    for ti, tok in enumerate(toks):
+        if positions is not None:
+            pos = positions[ti]
         if tok == b".":
             gappend(n)
             dappend((pos, n))
@@ -60,8 +70,13 @@ def solve_puzzle(block):
             pair = clues_get(tok)
             if pair is None:
                 down_s, _, across_s = tok.partition(b"\\")
-                pair = (int(down_s) if down_s else 0,
-                        int(across_s) if across_s else 0)
+                try:
+                    pair = (int(down_s) if down_s else 0,
+                            int(across_s) if across_s else 0)
+                except ValueError:
+                    return block
+                if pair[0] < 0 or pair[1] < 0:
+                    return block
                 CLUES[tok] = pair
             if pair[0]:
                 down_clues.append((r, c, pair[0]))
@@ -88,10 +103,21 @@ def solve_puzzle(block):
             cells.append(grid[i])
             i += 1
         idx = len(run_cells)
-        key = len(cells) * 46 + s
+        if len(cells) == 1:
+            if not 1 <= s <= 9:
+                return block
+            combos = (1 << s,)
+            union = 1 << s
+        elif not cells or len(cells) > 9 or s > 45:
+            return block
+        else:
+            key = len(cells) * 46 + s
+            combos = COMBOS[key]
+            if not combos:
+                return block
+            union = UNION[key]
         run_cells.append(tuple(cells))
-        run_combos.append(COMBOS[key])
-        union = UNION[key]
+        run_combos.append(combos)
         for cell in cells:
             cell_across[cell] = idx
             dom0[cell] &= union
@@ -103,10 +129,21 @@ def solve_puzzle(block):
             cells.append(grid[i])
             i += ncols
         idx = len(run_cells)
-        key = len(cells) * 46 + s
+        if len(cells) == 1:
+            if not 1 <= s <= 9:
+                return block
+            combos = (1 << s,)
+            union = 1 << s
+        elif not cells or len(cells) > 9 or s > 45:
+            return block
+        else:
+            key = len(cells) * 46 + s
+            combos = COMBOS[key]
+            if not combos:
+                return block
+            union = UNION[key]
         run_cells.append(tuple(cells))
-        run_combos.append(COMBOS[key])
-        union = UNION[key]
+        run_combos.append(combos)
         for cell in cells:
             cell_down[cell] = idx
             dom0[cell] &= union
@@ -309,7 +346,7 @@ def solve_puzzle(block):
                 elif mask not in combos:
                     return None
             return dom
-        seed = (cell_across[best], cell_down[best])
+        seed = tuple(x for x in (cell_across[best], cell_down[best]) if x >= 0)
         attempt = state[2]
         if attempt < 2:
             m = best_d
@@ -343,11 +380,17 @@ def solve_puzzle(block):
                 return got
         return None
 
+    if any(a < 0 and d < 0 for a, d in zip(cell_across, cell_down)):
+        return block
+    if not all(dom0):
+        return block
     dom = None
     while dom is None:
         state[0] = 0
         try:
             dom = search(dom0.copy(), list(range(nruns)))
+            if dom is None:
+                return block  # exhaustive search: unsolvable
         except TimeoutError:
             state[2] += 1
             if state[2] > 25:
